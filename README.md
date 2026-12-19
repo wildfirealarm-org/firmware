@@ -4,6 +4,12 @@ Firmware for the Wildfire Alarm sensor node: an open, low-cost module
 that towns and volunteers place at the forest edge to catch early signs of
 smoke and fire. See the mission document for the bigger picture.
 
+## Setting up a device
+
+[`docs/setup-manual.md`](docs/setup-manual.md) takes a battery-powered device
+from loose parts to reporting on the dashboard: assembly, software install,
+Notecard setup, the Notehub route, flashing, and troubleshooting.
+
 ## Which firmware to use
 
 | Folder | Use it for | Samples | Sends a batch |
