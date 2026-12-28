@@ -44,6 +44,18 @@
 
 #include "config.h"
 #include "anomaly.h"
+
+// Settings added after a node's config.h may have been written. Missing ones
+// fall back to "off", so an older config.h still builds and behaves as before.
+#ifndef MOTION_ALERT_ENABLED
+#define MOTION_ALERT_ENABLED 0
+#endif
+#ifndef MOTION_EVENTS_THRESHOLD
+#define MOTION_EVENTS_THRESHOLD 10
+#endif
+#ifndef LOCATION_GPS_ENABLED
+#define LOCATION_GPS_ENABLED 0
+#endif
 #include "victron_ble.h"
 
 // ---------------------------------------------------------------------------
@@ -127,6 +139,20 @@ static const uint32_t NO_SLEEP_UNREGISTERED_MS = 10UL * 60UL * 1000UL;  // but n
 static const uint32_t BATTERY_READ_INTERVAL_MS = 10UL * 60UL * 1000UL;
 static const uint32_t BATTERY_FIRST_READ_MS = 30UL * 1000UL;
 static const uint32_t BATTERY_STALE_MS = 30UL * 60UL * 1000UL;  // older is not attached
+
+// Motion alert (EXPERIMENTAL, MOTION_ALERT_ENABLED in config.h). The Notecard's
+// own accelerometer counts motion events and reports its orientation; the
+// node asks once a minute. Nothing is armed until the installer has had time
+// to mount the node, and the resting orientation is learned at that moment.
+static const uint32_t MOTION_CHECK_INTERVAL_MS = 60UL * 1000UL;
+static const uint32_t MOTION_ARM_DELAY_MS = 10UL * 60UL * 1000UL;   // after boot
+static const uint32_t TAMPER_REPEAT_MS = 15UL * 60UL * 1000UL;      // reminder while moving
+static const uint32_t TAMPER_STILL_MS = 30UL * 60UL * 1000UL;       // quiet this long = settled
+// GPS (LOCATION_GPS_ENABLED, needs an antenna on the Notecard's GPS connector).
+// In periodic mode the Notecard only powers GPS after its accelerometer sees
+// motion, so a node that never moves pays nothing for it.
+static const uint32_t GPS_IDLE_SECONDS = 60UL * 60UL;               // normal: hourly at most
+static const uint32_t GPS_TAMPER_SECONDS = 5UL * 60UL;              // while being moved
 static const uint8_t VICTRON_SCAN_S = 4;
 static const float BATTERY_LOW_V = 10.5f;   // 3S LiPo: 3.5 V/cell, time to worry
 
@@ -203,6 +229,8 @@ static bool sleepRejectedLogged = false;
 static const char* batteryStatus();
 static void hubSync();
 static void attachBattery(Reading& r);
+static const char* motionStatus();
+static biobot::Result lastResult;    // the detector's latest verdict, for tamper notes
 static uint32_t bmeRetries = 0;     // reads that needed a second attempt
 static bool pmFaultLogged = false;  // the per-sample PM complaint is printed once
 static uint32_t lastHeaterRetryMs = 0;
@@ -828,6 +856,7 @@ static void taskSample() {
   s.envValid = r.envValid;
   s.gasValid = r.gasValid;
   biobot::Result res = detector.update(s, millis());
+  lastResult = res;
   r.severity = res.severity;
   r.anomalyScore = res.score;
   sampleCount++;
@@ -901,19 +930,219 @@ static void taskStatus() {
   uint32_t untilSend = sinceSend >= DATA_SEND_INTERVAL_MS ? 0 : DATA_SEND_INTERVAL_MS - sinceSend;
   uint32_t up = millis();
   unsigned sleepPct = up ? (unsigned)((uint64_t)sleptMs * 100 / up) : 0;
-  Serial.printf("\n[STATUS] up %lu s | heap %u | registered %s | bme %s | pm %s | batt %s | "
+  Serial.printf("\n[STATUS] up %lu s | heap %u | registered %s | bme %s | pm %s | batt %s | motion %s | "
                 "buffer %u/%u | dropped %lu | retries %lu | severity %s | next send in %lu s | "
                 "asleep %u%% (%lu ticks)\n\n",
                 (unsigned long)(up / 1000), (unsigned)ESP.getFreeHeap(),
                 deviceRegistered ? "yes" : "no",
                 bmeReady ? (bmeHeaterOn ? "ok" : "ok, no gas") : "FAULT",
                 bmv080Ready ? (pmCache.valid ? "ok" : "ok, waiting") : "FAULT",
-                batteryStatus(),
+                batteryStatus(), motionStatus(),
                 bufferCount, BUFFER_CAPACITY,
                 (unsigned long)droppedReadings, (unsigned long)bmeRetries,
                 biobot::Detector::severityName(detector.severity()),
                 (unsigned long)(untilSend / 1000), sleepPct, (unsigned long)sleepTicks);
 }
+
+// ---------------------------------------------------------------------------
+// Motion alert (EXPERIMENTAL)
+// ---------------------------------------------------------------------------
+// A node that is picked up either rotates, which changes the orientation the
+// Notecard reports, or is jostled enough to rack up motion events. Either one
+// raises a tamper alert through alert.qo, the same path as a smoke alert, so
+// it reaches the incident email without any change on the server. While the
+// node keeps moving a reminder goes out every 15 minutes; once it has been
+// still for 30 minutes an all-clear goes out, and the new resting orientation
+// is learned. Every alert's Notehub envelope carries the node's best location,
+// which is the point: the last message says where it came to rest.
+
+// Motion alert state.
+static bool motionStarted = false;   // card.motion.mode accepted
+static bool motionArmed = false;     // resting orientation learned, alerts live
+static bool tamperActive = false;    // the node has moved and not yet settled
+static char restingOrientation[20] = "";
+static uint32_t lastMotionCheckMs = 0;
+static uint32_t lastMotionEventMs = 0;
+static uint32_t lastTamperNoteMs = 0;
+static uint32_t tamperEventTotal = 0;
+
+static bool detectorEventOpen() {
+  biobot::Severity sev = detector.severity();
+  return sev == biobot::Severity::ALERT || sev == biobot::Severity::CRITICAL ||
+         sev == biobot::Severity::FAULT;
+}
+
+static const char* motionStatus() {
+#if !MOTION_ALERT_ENABLED
+  return "off";
+#else
+  static char buf[32];
+  if (!motionStarted) return "unavailable";
+  if (!motionArmed) return "arming";
+  if (tamperActive) return "MOVED";
+  snprintf(buf, sizeof(buf), "armed, %s", restingOrientation);
+  return buf;
+#endif
+}
+
+#if MOTION_ALERT_ENABLED
+static void setGpsPeriod(uint32_t seconds) {
+#if LOCATION_GPS_ENABLED
+  J* req = notecard.newRequest("card.location.mode");
+  if (!req) return;
+  JAddStringToObject(req, "mode", "periodic");
+  JAddNumberToObject(req, "seconds", seconds);
+  J* rsp = notecard.requestAndResponse(req);
+  if (!rsp) {
+    Serial.println("[MOTION] card.location.mode: no response");
+    return;
+  }
+  if (notecard.responseError(rsp)) {
+    Serial.printf("[MOTION] card.location.mode: %s\n", JGetString(rsp, "err"));
+  } else {
+    Serial.printf("[MOTION] GPS: periodic, at most every %lu s, only after motion\n",
+                  (unsigned long)seconds);
+  }
+  notecard.deleteResponse(rsp);
+#else
+  (void)seconds;
+#endif
+}
+
+static void motionBegin() {
+  J* req = notecard.newRequest("card.motion.mode");
+  if (!req) return;
+  JAddBoolToObject(req, "start", true);
+  J* rsp = notecard.requestAndResponse(req);
+  if (!rsp) {
+    Serial.println("[MOTION] card.motion.mode: no response - motion alert disabled");
+    return;
+  }
+  if (notecard.responseError(rsp)) {
+    Serial.printf("[MOTION] card.motion.mode: %s - motion alert disabled\n", JGetString(rsp, "err"));
+    notecard.deleteResponse(rsp);
+    return;
+  }
+  notecard.deleteResponse(rsp);
+  motionStarted = true;
+  Serial.printf("[MOTION] accelerometer on (experimental). Alerts arm %lu min after boot - "
+                "mount the node before then\n", (unsigned long)(MOTION_ARM_DELAY_MS / 60000UL));
+  setGpsPeriod(GPS_IDLE_SECONDS);
+}
+
+// Motion events since the last call (the Notecard resets the count each time)
+// and the current orientation.
+static bool readMotion(int& count, char* orientation, size_t len) {
+  J* req = notecard.newRequest("card.motion");
+  if (!req) return false;
+  J* rsp = notecard.requestAndResponse(req);
+  if (!rsp) return false;
+  bool ok = !notecard.responseError(rsp);
+  if (ok) {
+    count = (int)JGetNumber(rsp, "count");
+    const char* st = JGetString(rsp, "status");
+    snprintf(orientation, len, "%s", (st && st[0]) ? st : "unknown");
+  }
+  notecard.deleteResponse(rsp);
+  return ok;
+}
+
+static bool sendTamper(const char* event, int count, const char* orientation) {
+  J* body = JCreateObject();
+  if (!body) return false;
+  // While a smoke or sensor event is open on the server, a tamper note must not
+  // overwrite its severity or close it, so it rides along as an update.
+  const bool open = detectorEventOpen();
+  JAddStringToObject(body, "request_type", "anomaly");
+  JAddStringToObject(body, "deviceId", DEVICE_ID);
+  JAddStringToObject(body, "event", event);
+  JAddStringToObject(body, "severity",
+                     open ? biobot::Detector::severityName(detector.severity()) : "fault");
+  JAddNumberToObject(body, "score", open ? lastResult.score : 0);
+  char ts[32];
+  if (nowIso(ts, sizeof(ts))) JAddStringToObject(body, "timestamp", ts);
+  JAddNumberToObject(body, "uptimeMs", millis());
+
+  J* signals = JAddArrayToObject(body, "signals");
+  if (open) {
+    for (uint16_t rest = lastResult.signals; biobot::Signal s = biobot::Detector::nextSignal(rest);) {
+      JAddItemToArray(signals, JCreateString(biobot::Detector::signalName(s)));
+    }
+  }
+  if (strcmp(event, "cleared") != 0) JAddItemToArray(signals, JCreateString("device_moved"));
+
+  J* motion = JAddObjectToObject(body, "motion");
+  if (motion) {
+    JAddNumberToObject(motion, "events", count);
+    JAddNumberToObject(motion, "eventsSinceMoved", tamperEventTotal);
+    JAddStringToObject(motion, "orientation", orientation);
+    JAddStringToObject(motion, "restingOrientation", restingOrientation);
+  }
+
+  bool ok = noteAdd("alert.qo", body, true);
+  if (ok) hubSync();
+  return ok;
+}
+
+static void taskMotion() {
+  if (!motionStarted) return;
+  uint32_t now = millis();
+  if ((uint32_t)(now - lastMotionCheckMs) < MOTION_CHECK_INTERVAL_MS) return;
+  lastMotionCheckMs = now;
+
+  int count = 0;
+  char orientation[20];
+  if (!readMotion(count, orientation, sizeof(orientation))) return;
+  if (count > 0) lastMotionEventMs = now;
+
+  if (!motionArmed) {
+    if (now < MOTION_ARM_DELAY_MS) return;  // still being installed
+    snprintf(restingOrientation, sizeof(restingOrientation), "%s", orientation);
+    motionArmed = true;
+    Serial.printf("[MOTION] armed - resting orientation %s, alert at %d motion events a minute "
+                  "or any change of orientation\n", restingOrientation, MOTION_EVENTS_THRESHOLD);
+    return;
+  }
+
+  const bool turned = strcmp(orientation, restingOrientation) != 0 &&
+                      strcmp(orientation, "unavailable") != 0 && strcmp(orientation, "unknown") != 0;
+  const bool shaken = count >= MOTION_EVENTS_THRESHOLD;
+
+  if (!tamperActive) {
+    if (!turned && !shaken) return;
+    tamperActive = true;
+    tamperEventTotal = (uint32_t)count;
+    lastTamperNoteMs = now;
+    lastMotionEventMs = now;
+    const char* event = detectorEventOpen() ? "updated" : "raised";
+    Serial.printf("[MOTION] MOVED - %d events, orientation %s (was %s) - sending %s\n",
+                  count, orientation, restingOrientation, event);
+    if (!sendTamper(event, count, orientation)) Serial.println("[MOTION] ERROR: failed to queue tamper note");
+    setGpsPeriod(GPS_TAMPER_SECONDS);
+    return;
+  }
+
+  tamperEventTotal += (uint32_t)count;
+  if (count > 0 && (uint32_t)(now - lastTamperNoteMs) >= TAMPER_REPEAT_MS) {
+    lastTamperNoteMs = now;
+    Serial.printf("[MOTION] still moving - %lu events so far\n", (unsigned long)tamperEventTotal);
+    sendTamper("updated", count, orientation);
+  }
+  if ((uint32_t)(now - lastMotionEventMs) >= TAMPER_STILL_MS) {
+    tamperActive = false;
+    Serial.printf("[MOTION] still for %lu min - settled, resting orientation now %s\n",
+                  (unsigned long)(TAMPER_STILL_MS / 60000UL), orientation);
+    // An open smoke or sensor event owns the incident; let the detector close it.
+    if (!detectorEventOpen()) sendTamper("cleared", 0, orientation);
+    snprintf(restingOrientation, sizeof(restingOrientation), "%s", orientation);
+    tamperEventTotal = 0;
+    setGpsPeriod(GPS_IDLE_SECONDS);
+  }
+}
+#else
+static void motionBegin() {}
+static void taskMotion() {}
+#endif
 
 // ---------------------------------------------------------------------------
 // Battery, via the charge controller's BLE readout
@@ -1042,6 +1271,8 @@ void setup() {
   Serial.printf("Sleep mode:    %d (%s)\n", SLEEP_MODE,
                 SLEEP_MODE == 0 ? "never" : SLEEP_MODE == 2 ? "always" : "unless the serial monitor is open");
   Serial.printf("Battery:       %s\n", VICTRON_BLE_ENABLED ? "Victron BLE readout" : "off");
+  Serial.printf("Motion alert:  %s%s\n", MOTION_ALERT_ENABLED ? "on (experimental)" : "off",
+                MOTION_ALERT_ENABLED && LOCATION_GPS_ENABLED ? ", GPS after motion" : "");
   Serial.printf("Batch size:    %u readings (buffer %u)\n", BATCH_SIZE, BUFFER_CAPACITY);
   Serial.printf("Batches/month: ~%lu\n", (unsigned long)((30UL * 24UL * 3600UL * 1000UL) / DATA_SEND_INTERVAL_MS));
   Serial.printf("Free heap:     %u bytes\n", (unsigned)ESP.getFreeHeap());
@@ -1068,6 +1299,7 @@ void setup() {
   }
 
   notecardBegin();
+  motionBegin();
 
 #if VICTRON_BLE_ENABLED
   victronKeyOk = victron::parseKey(VICTRON_BLE_KEY, victronKey);
@@ -1094,6 +1326,7 @@ void loop() {
   taskPm();
   taskSample();
   taskBattery();
+  taskMotion();
   taskSend();
   taskSyncCheck();
   taskStatus();

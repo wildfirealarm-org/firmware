@@ -40,3 +40,22 @@
 // 1 prints every Victron advertisement seen, with raw bytes - leave on for the
 // first bench run so a wrong key or an unexpected record is obvious.
 #define VICTRON_BLE_VERBOSE 1
+
+// ---------------------------------------------------------------------------
+// Motion alert - EXPERIMENTAL
+// ---------------------------------------------------------------------------
+// 1 to send a tamper alert when the node is moved, using the Notecard's own
+// accelerometer. Alerts arm 10 minutes after power-up, so mount the node
+// before then. The alert goes out through alert.qo with severity "fault" and
+// the signal "device_moved"; a reminder follows every 15 minutes while the node
+// keeps moving, and an all-clear once it has been still for 30 minutes.
+#define MOTION_ALERT_ENABLED 0
+
+// Motion events in one minute that count as being handled, even without a
+// change of orientation. Raise it if wind on a flexible mount sets it off.
+#define MOTION_EVENTS_THRESHOLD 10
+
+// 1 to let the Notecard take GPS fixes, which needs an antenna on its GPS
+// connector. It only powers GPS after the accelerometer sees motion: at most
+// hourly normally, every 5 minutes while the node is being moved.
+#define LOCATION_GPS_ENABLED 0

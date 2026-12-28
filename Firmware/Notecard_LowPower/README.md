@@ -85,3 +85,42 @@ should read `asleep 90%` or better. Then put it back to 1 for deployment.
 The first ~3 minutes of serial output, plus one status line from later on.
 That is enough to see the battery readout, the sample cadence and whether
 sleep is happening.
+
+## Motion alert (experimental)
+
+Off by default; set `MOTION_ALERT_ENABLED 1` in `config.h` to try it. Not
+yet tested on hardware.
+
+The Notecard's built-in accelerometer counts motion events and reports which
+way up it is. Once a minute the node asks. Ten minutes after power-up it
+learns its resting orientation and arms. A change of orientation, or
+`MOTION_EVENTS_THRESHOLD` motion events within one minute, raises a tamper
+alert.
+
+| Moment | Note sent | Severity and signals |
+| --- | --- | --- |
+| Node moved | `alert.qo`, event `raised` | `fault`, `device_moved` |
+| Still moving, every 15 min | `alert.qo`, event `updated` | `fault`, `device_moved` |
+| Still for 30 min | `alert.qo`, event `cleared` | the new resting orientation is learned |
+
+These go through the same path as smoke alerts, so the server opens an
+incident and sends the incident email with no server change. Each note's
+Notehub envelope carries the node's best known location. The `cleared` note
+says where the node came to rest. If a smoke or sensor event is already open,
+the tamper note is sent as an `updated` carrying the open event's severity,
+and no `cleared` is sent, so the tamper note cannot downgrade or close a
+real alarm. Each note also carries a `motion` object with the event counts
+and the old and new orientations.
+
+`LOCATION_GPS_ENABLED 1` puts the Notecard's GPS in periodic mode. The GPS
+then only switches on after the accelerometer sees motion: at most hourly
+normally, every 5 minutes while the node is being moved. This needs a GPS
+antenna on the Notecard's second u.FL connector. Without it, location comes
+from cell towers only, which is often off by a kilometre or more.
+
+Things to watch when testing:
+- Wind on a flexible mount may produce motion events. Raise
+  `MOTION_EVENTS_THRESHOLD` if it causes false alerts. A change of
+  orientation always counts.
+- The first `card.motion` reading after arming discards anything counted
+  during installation.
